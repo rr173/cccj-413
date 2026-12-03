@@ -1,0 +1,159 @@
+{
+  "format": "mqt1",
+  "kind": "rect-proof",
+  "version": 2,
+  "root": "b7ecaaafd16b130a93b5850578521bc17623a575525a471d82f4b69033b6ec19",
+  "count": 2,
+  "depth": 4,
+  "space": 16,
+  "rect": [
+    14,
+    0,
+    100,
+    15
+  ],
+  "points": [],
+  "proof": {
+    "t": "node",
+    "c": [
+      {
+        "t": "pruned",
+        "n": 2,
+        "h": "97905474787cf5bd50317bd91430df8552ca1caaf95200ec8ddd562ed3612775"
+      },
+      {
+        "t": "node",
+        "c": [
+          {
+            "t": "pruned",
+            "n": 0,
+            "h": "984b02b57f5da472c515502d259f2706ef944c4b82dddd6aa0598361cc4e2e3b"
+          },
+          {
+            "t": "node",
+            "c": [
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              },
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              }
+            ]
+          },
+          {
+            "t": "pruned",
+            "n": 0,
+            "h": "984b02b57f5da472c515502d259f2706ef944c4b82dddd6aa0598361cc4e2e3b"
+          },
+          {
+            "t": "node",
+            "c": [
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              },
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "t": "pruned",
+        "n": 0,
+        "h": "1b16b677477c87e4ef1c996800682debedba3a848427154286395594cd724894"
+      },
+      {
+        "t": "node",
+        "c": [
+          {
+            "t": "pruned",
+            "n": 0,
+            "h": "984b02b57f5da472c515502d259f2706ef944c4b82dddd6aa0598361cc4e2e3b"
+          },
+          {
+            "t": "node",
+            "c": [
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              },
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              }
+            ]
+          },
+          {
+            "t": "pruned",
+            "n": 0,
+            "h": "984b02b57f5da472c515502d259f2706ef944c4b82dddd6aa0598361cc4e2e3b"
+          },
+          {
+            "t": "node",
+            "c": [
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              },
+              {
+                "t": "pruned",
+                "n": 0,
+                "h": "e4b69a66e57b75dd62c264efc0e212f81b25d997bbcd973df5dc5ec5ae4abefc"
+              },
+              {
+                "t": "full",
+                "n": 0
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "stats": {
+    "records_read": 2,
+    "records_written": 0,
+    "points_returned": 0,
+    "proof_items": 29
+  }
+}

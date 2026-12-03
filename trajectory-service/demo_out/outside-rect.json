@@ -1,0 +1,23 @@
+{
+  "format": "mqt1",
+  "kind": "rect-proof",
+  "version": 2,
+  "root": "b7ecaaafd16b130a93b5850578521bc17623a575525a471d82f4b69033b6ec19",
+  "count": 2,
+  "depth": 4,
+  "space": 16,
+  "rect": [
+    1000,
+    -50,
+    2000,
+    -10
+  ],
+  "points": [],
+  "proof": null,
+  "stats": {
+    "records_read": 1,
+    "records_written": 0,
+    "points_returned": 0,
+    "proof_items": 0
+  }
+}
