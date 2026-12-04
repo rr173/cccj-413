@@ -69,6 +69,20 @@ def main():
     sp = sub.add_parser("publish", help="发布：冻结当前获准集合为新版本")
     sp.add_argument("--crash-after", choices=["tx"], help="故障注入：发布事务中途崩溃")
 
+    sp = sub.add_parser("retire", help="受理某发布版退役（重复请求返回当前回收进度）")
+    sp.add_argument("--version", type=int, required=True)
+
+    sp = sub.add_parser("recycle", help="推进一个回收批次（可反复复跑，进程被杀后续跑同一库）")
+    sp.add_argument("--crash-after-batch", action="store_true",
+                    help="故障注入：本批完成、提交前模拟强杀（exit 3）")
+
+    sub.add_parser("retirements", help="全部退役版本与回收进度台账")
+
+    sp = sub.add_parser("retirement", help="单个退役版本的回收进度")
+    sp.add_argument("--version", type=int, required=True)
+
+    sub.add_parser("gc", help="回收状态机总览（走查/工作队列/零引用/批次）")
+
     sub.add_parser("status", help="服务状态")
     sub.add_parser("recover", help="崩溃恢复（每次启动也会自动执行）")
     sub.add_parser("versions", help="列出已发布版本")
@@ -132,6 +146,10 @@ def main():
     sub.add_parser("lab-sheets", help="列出全部实验单")
     sub.add_parser("lab-jobs", help="列出窗口作业与领取进度（运维视图）")
 
+    sp = sub.add_parser("lab-points", help="凭当前有效领取凭据读取对应窗口点与证明")
+    sp.add_argument("--token", required=True)
+    sp.add_argument("--out", default=None)
+
     args = p.parse_args()
 
     try:
@@ -160,6 +178,27 @@ def main():
             app = get_app(args)
             app.store.reset_counters()
             out(with_stats(app, app.publish(crash_after=args.crash_after)))
+            return
+        if args.cmd == "retire":
+            app = get_app(args)
+            app.store.reset_counters()
+            out(with_stats(app, app.retire_version(args.version)))
+            return
+        if args.cmd == "recycle":
+            app = get_app(args)
+            out(app.recycle_step(crash_after_batch=args.crash_after_batch))
+            return
+        if args.cmd == "retirements":
+            app = get_app(args)
+            out(app.retirement_status())
+            return
+        if args.cmd == "retirement":
+            app = get_app(args)
+            out(app.retirement_status(args.version))
+            return
+        if args.cmd == "gc":
+            app = get_app(args)
+            out(app.gc_overview())
             return
         if args.cmd == "status":
             app = get_app(args)
@@ -267,6 +306,17 @@ def main():
         if args.cmd == "lab-jobs":
             app = get_app(args)
             out({"jobs": Lab(app.store).list_jobs()})
+            return
+        if args.cmd == "lab-points":
+            app = get_app(args)
+            job, doc = Lab(app.store).points_for_claim(args.token)
+            payload = {"job": {"job_id": job["job_id"], "version": job["version"],
+                               "rect": job["rect"], "status": job["status"]},
+                       "proof": doc}
+            if args.out:
+                with open(args.out, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+            out(payload)
             return
     except LabError as e:
         die(e, code=2)

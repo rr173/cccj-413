@@ -45,6 +45,7 @@ import time
 
 import kinematics
 import mqt
+from app import RetiredVersionError, AppError
 
 LAB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lab_groups (
@@ -164,6 +165,23 @@ class Lab:
             out.append((rect, key))
         return out
 
+    def _job_root_ref(self, conn, job_id, version, delta):
+        """等待作业对其版本根的保留引用增减（inc=进入 waiting，dec=离开 waiting）。
+
+        每个 waiting 作业独立持有一条根引用；作业离开 waiting（dead/done）时释放。
+        只入队一条有界根事件，整棵树（含与其他版本共享的节点）的引用计数由回收
+        批次分批展开，保证退役回收不会删掉已接实验单仍需读取的任何节点。
+        来源名 job<id> 稳定，inc/dec 成对出现。
+        """
+        root = conn.execute("SELECT root FROM versions WHERE version=?",
+                            (version,)).fetchone()[0]
+        depth = int(self.store.get_meta("depth"))
+        if root == mqt.empty_hashes(depth)[depth]:
+            return
+        kind = "inc" if delta > 0 else "dec"
+        # 每个作业的进入/离开 waiting 各开一次走查；走查完成前该版本不会被判定可回收。
+        self.store.gc_walk_open(kind, f"job{job_id}", root, depth, version=int(version))
+
     # ---------- 小组与机时额度 ----------
 
     def configure_group(self, gid, quota):
@@ -217,10 +235,13 @@ class Lab:
         self.store.begin()
         conn = self.store.conn
         quota = self._require_group(conn, gid)
-        if conn.execute("SELECT 1 FROM versions WHERE version=?", (version,)).fetchone() is None:
+        vrow = conn.execute(
+            "SELECT root,status FROM versions WHERE version=?", (version,)).fetchone()
+        if vrow is None:
             raise LabError(f"unknown published version {version}", 404)
 
-        # 幂等：同组同单号 -> 内容必须完全一致（同版本、同一组窗口），否则拒绝
+        # 幂等：同组同单号 -> 内容必须完全一致（同版本、同一组窗口），否则拒绝。
+        # 已接实验单的原样重送即使发生在版本退役之后，也仍返回原单（不产生新作业）。
         existing = conn.execute(
             "SELECT id,version FROM lab_sheets WHERE gid=? AND sheet_id=?",
             (gid, sheet_id)).fetchone()
@@ -240,6 +261,10 @@ class Lab:
             view = self.get_sheet(gid, sheet_id)
             view["resubmitted"] = True
             return view
+
+        if vrow[1] == "retired":
+            # 受理退役后的版本拒绝“新”实验单；退役与提交在写事务上串行化，先成功者为准。
+            raise RetiredVersionError(version)
 
         used, reserved = self._usage(conn, gid)
         # 估算新增预留：作业不存在或未完成、且本组尚未预留的窗口
@@ -272,12 +297,16 @@ class Lab:
                     "INSERT INTO lab_jobs(seq,version,rect,status,created,updated) "
                     "VALUES(?,?,?,'waiting',?,?)",
                     (self._next_seq("lab_job_seq"), version, key, now, now)).lastrowid
+                # 新等待作业锁定该发布版：成为一条保留根，整棵树引用 +1，
+                # 保证退役回收不会删掉已接实验单仍需读取的节点。
+                self._job_root_ref(conn, job_id, version, +1)
             else:
                 job_id = job[0]
                 if job[1] == "dead":  # 最后等待单曾取消，重新提交 -> 重新领取
                     conn.execute(
                         "UPDATE lab_jobs SET status='waiting',token=NULL,lease_until=NULL,"
                         "updated=? WHERE id=? AND status='dead'", (now, job_id))
+                    self._job_root_ref(conn, job_id, version, +1)
             win_status = "done" if (job is not None and job[1] == "done") else "waiting"
             result = None
             if win_status == "done":
@@ -335,9 +364,15 @@ class Lab:
             if conn.execute(
                     "SELECT 1 FROM lab_sheet_windows WHERE job_id=? AND status='waiting' "
                     "LIMIT 1", (job_id,)).fetchone() is None:
+                row = conn.execute(
+                    "SELECT version FROM lab_jobs WHERE id=? AND status!='done'",
+                    (job_id,)).fetchone()
                 conn.execute(
                     "UPDATE lab_jobs SET status='dead',token=NULL,lease_until=NULL,updated=? "
                     "WHERE id=? AND status!='done'", (now, job_id))
+                if row is not None:
+                    # 最后一份等待需求消失：无须再为历史实验单保留该版轨迹节点
+                    self._job_root_ref(conn, job_id, int(row[0]), -1)
         conn.execute("UPDATE lab_sheets SET status='cancelled' WHERE id=?", (sheet_pk,))
         self.store.commit()
         return self.get_sheet(gid, sheet_id)
@@ -419,6 +454,7 @@ class Lab:
             conn.execute(
                 "UPDATE lab_jobs SET status='dead',token=NULL,lease_until=NULL,updated=? "
                 "WHERE id=?", (now, job_id))
+            self._job_root_ref(conn, job_id, version, -1)
             self.store.commit()
             raise LabError("no sheet is waiting for this job; result rejected", 409)
         gid, sheet_id = payer
@@ -441,6 +477,8 @@ class Lab:
             "UPDATE lab_jobs SET status='done',result=?,token=NULL,done_token=?,"
             "lease_until=NULL,updated=? WHERE id=?",
             (result_json, token, now, job_id))
+        # 作业完成：历史结果已落盘，不再需要读取该版轨迹节点，释放保留根引用
+        self._job_root_ref(conn, job_id, version, -1)
         # 所有仍在等待的窗口落同一结果；已取消的窗口不补写
         conn.execute(
             "UPDATE lab_sheet_windows SET status='done',result=? "
@@ -528,10 +566,53 @@ class Lab:
             rows = conn.execute("SELECT gid,sheet_id FROM lab_sheets ORDER BY id").fetchall()
         return [self.get_sheet(g, sid) for g, sid in rows]
 
+    # ---------- 凭据授权的工作点读取 ----------
+
+    def points_for_claim(self, token):
+        """工作进程只能凭当前有效领取凭据读取对应版本、对应窗口的点。
+
+        校验通过后即使该版本已退役，仍可读取（已接实验单必须能做完）；过期、
+        换领（旧凭据）、最后等待单取消（dead）与已结算（done）的凭据一律拒绝。
+        返回 (作业视图, 矩形证明文档)。
+        """
+        token = str(token)
+        now = self._now()
+        self.store.begin()
+        conn = self.store.conn
+        row = conn.execute(
+            "SELECT id,seq,version,rect,status,result,token,lease_until,claim_count,"
+            "created,updated FROM lab_jobs WHERE token=?", (token,)).fetchone()
+        if row is None:
+            self._rollback()
+            raise LabError("invalid or superseded claim token", 403)
+        (jid, seq, version, rect_key, status, result, cur_token, lease_until,
+         claim_count, created, updated) = row
+        if status != "waiting" or token != cur_token:
+            self._rollback()
+            raise LabError("claim token is no longer valid for reading points", 403)
+        if lease_until is not None and now > float(lease_until):
+            self._rollback()
+            raise LabError("claim token has expired", 403)
+        v = self.store.get_version(version)  # 退役版本也允许：凭据本身即授权
+        rect = json.loads(rect_key)
+        from app import Tree
+        tree = Tree(self.store, int(self.store.get_meta("depth")))
+        doc = App_rect_doc(self.store, tree, v, rect)
+        job = {"job_id": jid, "seq": seq, "version": version, "rect": rect,
+               "status": status, "result": json.loads(result) if result is not None else None,
+               "token": cur_token, "lease_until": lease_until, "claim_count": claim_count,
+               "created": created, "updated": updated}
+        self.store.commit()
+        return job, doc
+
     # ---------- 供工作进程离线复算：读指定发布版（即使期间又发了新版） ----------
 
     def points_for_job(self, version, rect):
-        """读取指定发布版矩形内的全部获准点（含边界、含同坐标不同编号点）。"""
+        """读取指定发布版矩形内的全部获准点（含边界、含同坐标不同编号点）。
+
+        仅供本地离线工作进程在已领取作业后内部调用；HTTP 通道必须走
+        points_for_claim 的凭据校验。
+        """
         version = int(version)
         rect = mqt.norm_rect(*rect)
         v = self.store.get_version(version)
@@ -550,3 +631,21 @@ class Lab:
         res = kinematics.max_squared_displacement(points)
         return res if res is not None else {"msd": None, "pair": None,
                                             "n_points": len(points)}
+
+
+def App_rect_doc(store, tree, vinfo, rect):
+    """与 App._rect_doc 相同的证明文档构造（避免循环导入，复用同一份约定）。"""
+    depth = int(store.get_meta("depth"))
+    space = 1 << depth
+    doc = {"format": mqt.FORMAT, "kind": "rect-proof",
+           "version": vinfo["version"], "root": vinfo["root"],
+           "count": vinfo["count"], "depth": depth, "space": space,
+           "rect": list(rect), "version_status": vinfo["status"]}
+    if not mqt.region_intersects((0, 0, space - 1, space - 1), rect):
+        doc["points"] = []
+        doc["proof"] = None
+    else:
+        proof, points = tree.rect_proof(vinfo["root"], vinfo["count"], rect)
+        doc["points"] = points
+        doc["proof"] = proof
+    return doc

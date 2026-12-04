@@ -22,7 +22,15 @@
   GET  /lab/sheets?group=G                             实验单列表（group 可省）
   GET  /lab/jobs                                       窗口作业与领取进度（运维视图）
   POST /lab/claim   {"worker_id"?}                     工作进程领取有期限作业
+  POST /lab/points  {"token"}                          凭据授权读取对应窗口点+证明
   POST /lab/report  {"token","result"}                 工作进程回报结果
+
+端点（在线退役与分批回收，新增）：
+  POST /retire    {"version"}                          受理退役（重复请求返回当前进度）
+  GET  /retire?v=N                                     某版本退役/回收进度
+  GET  /retirements                                    全部退役版本台账
+  POST /recycle   {"crash_after_batch"?: bool}         推进一个回收批次（可复跑）
+  GET  /gc                                             回收状态机总览
 """
 from __future__ import annotations
 
@@ -35,7 +43,7 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from app import App
+from app import App, AppError
 from lab import Lab, LabError
 
 _LOCK = threading.Lock()  # 单写者：请求串行化（演示服务，够用）
@@ -103,9 +111,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"sheets": self.lab.list_sheets(q.get("group"))})
             elif path == "/lab/jobs":
                 self._send({"jobs": self.lab.list_jobs()})
+            elif path == "/retire":
+                self._send(self.app.retirement_status(int(q["v"])))
+            elif path == "/retirements":
+                self._send(self.app.retirement_status())
+            elif path == "/gc":
+                self._send(self.app.gc_overview())
             else:
                 self._send({"error": "not found"}, 404)
-        except LabError as e:
+        except (LabError, AppError) as e:
             self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)
@@ -137,9 +151,24 @@ class Handler(BaseHTTPRequestHandler):
                     self._send({"job": job})
             elif path == "/lab/report":
                 self._send(self.lab.report_result(body["token"], body["result"]))
+            elif path == "/lab/points":
+                job, doc = self.lab.points_for_claim(body["token"])
+                self._send({"job": {"job_id": job["job_id"], "version": job["version"],
+                                    "rect": job["rect"], "status": job["status"],
+                                    "lease_until": job["lease_until"]},
+                            "proof": doc})
+            elif path == "/retire":
+                self.app.store.reset_counters()
+                doc = self.app.retire_version(body["version"])
+                doc["records_read"] = self.app.store.reads
+                doc["records_written"] = self.app.store.writes
+                self._send(doc)
+            elif path == "/recycle":
+                self._send(self.app.recycle_step(
+                    crash_after_batch=bool(body.get("crash_after_batch"))))
             else:
                 self._send({"error": "not found"}, 404)
-        except LabError as e:
+        except (LabError, AppError) as e:
             self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)

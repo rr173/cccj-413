@@ -63,11 +63,10 @@ class HttpLabClient:
     def report(self, token, result):
         return self._post("/lab/report", {"token": token, "result": result})
 
-    def points(self, version, rect):
-        x0, y0, x1, y1 = rect
-        qs = (f"x0={x0}&y0={y0}&x1={x1}&y1={y1}&version={version}")
-        doc = self._get(f"/query/rect?{qs}")
-        return doc["points"], doc
+    def points_for_claim(self, token):
+        """凭当前有效领取凭据读取对应窗口的点集与完备性证明（退役版本同样放行）。"""
+        doc = self._post("/lab/points", {"token": token})
+        return doc["proof"]["points"], doc["proof"], doc["job"]
 
     def health(self):
         return self._get("/status")
@@ -99,8 +98,9 @@ def process_one(client, worker_id, hold_seconds=0.0, verify_proof=False,
     print(json.dumps({"event": "claimed", "worker": worker_id, "job_id": job["job_id"],
                       "version": version, "rect": rect, "lease_until": job["lease_until"]},
                      ensure_ascii=False))
-    # 计算严格读取作业锁定的发布版（query 显式带 version，服务不会偷偷换成最新版）
-    points, proof_doc = client.points(version, rect)
+    # 计算严格读取作业锁定的发布版：取点必须携带本次领取凭据，
+    # 服务校验凭据对应版本/窗口；退役版本上的已接作业仍可读取。
+    points, proof_doc, _job = client.points_for_claim(token)
     if verify_proof:
         import mqt
         root = (trusted_roots or {}).get(str(version)) or proof_doc["root"]
@@ -165,7 +165,14 @@ def run_local(args):
                       "version": job["version"], "rect": job["rect"]}, ensure_ascii=False))
     if args.hold_seconds:
         time.sleep(args.hold_seconds)
-    result = lab.compute_job(job["version"], job["rect"])
+    # 与 HTTP 模式一致：只能凭当前有效领取凭据读取对应窗口的点（退役版本同样放行）
+    try:
+        _job, proof_doc = lab.points_for_claim(job["token"])
+    except Exception as e:  # 凭据已失效（过期/换领/取消/结算）：放弃本作业
+        print(json.dumps({"event": "points-rejected", "worker": worker_id,
+                          "job_id": job["job_id"], "error": str(e)}, ensure_ascii=False))
+        return 2
+    result = compute_from_points(proof_doc["points"])
     try:
         ack = lab.report_result(job["token"], result)
     except Exception as e:  # 凭据失效等：结果丢弃
