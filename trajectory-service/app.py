@@ -60,6 +60,10 @@ class Store:
         self.writes = 0
 
     def begin(self):
+        # 回收同连接上被遗弃的未提交事务（例如上层方法在事务中抛异常），
+        # 未提交的改动本就不应生效，回滚后再开启新的写事务。
+        if self.conn.in_transaction:
+            self.conn.execute("ROLLBACK")
         self.conn.execute("BEGIN IMMEDIATE")
 
     def commit(self):

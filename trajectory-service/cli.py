@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mqt
 from app import App
+from lab import Lab, LabError
 
 
 def out(obj):
@@ -105,6 +106,31 @@ def main():
     sp.add_argument("--proof", required=True)
     sp.add_argument("--root", default=None)
     sp.add_argument("--version-info", default=None)
+
+    # ---- 实验单服务 ----
+    sp = sub.add_parser("lab-group", help="配置小组机时额度")
+    sp.add_argument("--group", required=True)
+    sp.add_argument("--quota", type=int, required=True)
+
+    sub.add_parser("lab-quotas", help="查询各组 已用/预留/可用 机时")
+
+    sp = sub.add_parser("lab-submit", help="提交实验单（幂等：同组同单号）")
+    sp.add_argument("--group", required=True)
+    sp.add_argument("--sheet-id", required=True)
+    sp.add_argument("--version", type=int, required=True)
+    sp.add_argument("--rect", action="append", required=True,
+                    help="x0,y0,x1,y1；可重复提供，单内不得重复")
+
+    sp = sub.add_parser("lab-cancel", help="取消未完成的实验单")
+    sp.add_argument("--group", required=True)
+    sp.add_argument("--sheet-id", required=True)
+
+    sp = sub.add_parser("lab-sheet", help="查询整单状态及已完成窗口")
+    sp.add_argument("--group", required=True)
+    sp.add_argument("--sheet-id", required=True)
+
+    sub.add_parser("lab-sheets", help="列出全部实验单")
+    sub.add_parser("lab-jobs", help="列出窗口作业与领取进度（运维视图）")
 
     args = p.parse_args()
 
@@ -211,6 +237,39 @@ def main():
                                           doc["member"], doc["proof"])
             out({"valid": ok, "message": msg, "id": doc["id"], "member": doc["member"]})
             sys.exit(0 if ok else 2)
+        # ---- 实验单服务 ----
+        if args.cmd == "lab-group":
+            app = get_app(args)
+            out(Lab(app.store).configure_group(args.group, args.quota))
+            return
+        if args.cmd == "lab-quotas":
+            app = get_app(args)
+            out({"quotas": Lab(app.store).list_quotas()})
+            return
+        if args.cmd == "lab-submit":
+            app = get_app(args)
+            rects = [[int(v) for v in spec.split(",")] for spec in args.rect]
+            out(Lab(app.store).submit_sheet(
+                args.group, args.sheet_id, args.version, rects))
+            return
+        if args.cmd == "lab-cancel":
+            app = get_app(args)
+            out(Lab(app.store).cancel_sheet(args.group, args.sheet_id))
+            return
+        if args.cmd == "lab-sheet":
+            app = get_app(args)
+            out(Lab(app.store).get_sheet(args.group, args.sheet_id))
+            return
+        if args.cmd == "lab-sheets":
+            app = get_app(args)
+            out({"sheets": Lab(app.store).list_sheets()})
+            return
+        if args.cmd == "lab-jobs":
+            app = get_app(args)
+            out({"jobs": Lab(app.store).list_jobs()})
+            return
+    except LabError as e:
+        die(e, code=2)
     except ValueError as e:
         die(e)
     except mqt.ProofError as e:

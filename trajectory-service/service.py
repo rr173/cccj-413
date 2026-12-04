@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """service.py — 轨迹服务 HTTP JSON API（仅标准库）。
 
-端点：
+端点（轨迹发布/查询，原有）：
   GET  /status                          服务状态
   GET  /versions                        已发布版本列表
   GET  /version?v=N                     某版本公开参数（根值等）
@@ -11,6 +11,18 @@
   POST /publish  {}                     冻结当前获准集合为新版本
   GET  /query/rect?x0&y0&x1&y1&version  区间查询 + 完备性证明
   GET  /query/id?id&version             点号查询 + 成员/非成员证明
+
+端点（实验单服务，新增）：
+  POST /lab/groups  {"group","quota"}                 配置小组机时额度
+  GET  /lab/quotas                                     全部小组 已用/预留/可用
+  GET  /lab/quota?group=G                              单小组机时
+  POST /lab/submit {"group","sheet_id","version","rects":[[x0,y0,x1,y1],...]}
+  POST /lab/cancel {"group","sheet_id"}                取消未完成实验单
+  GET  /lab/sheet?group=G&sheet_id=S                   整单状态与已完成窗口
+  GET  /lab/sheets?group=G                             实验单列表（group 可省）
+  GET  /lab/jobs                                       窗口作业与领取进度（运维视图）
+  POST /lab/claim   {"worker_id"?}                     工作进程领取有期限作业
+  POST /lab/report  {"token","result"}                 工作进程回报结果
 """
 from __future__ import annotations
 
@@ -24,12 +36,14 @@ from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app import App
+from lab import Lab, LabError
 
 _LOCK = threading.Lock()  # 单写者：请求串行化（演示服务，够用）
 
 
 class Handler(BaseHTTPRequestHandler):
     app: App = None  # 由 main() 注入
+    lab: Lab = None
 
     def log_message(self, *a):
         pass
@@ -79,8 +93,20 @@ class Handler(BaseHTTPRequestHandler):
                 doc = self.app.query_id(q["id"],
                                         version=int(q["version"]) if "version" in q else None)
                 self._send(doc)
+            elif path == "/lab/quotas":
+                self._send({"quotas": self.lab.list_quotas()})
+            elif path == "/lab/quota":
+                self._send(self.lab.get_quota(q["group"]))
+            elif path == "/lab/sheet":
+                self._send(self.lab.get_sheet(q["group"], q["sheet_id"]))
+            elif path == "/lab/sheets":
+                self._send({"sheets": self.lab.list_sheets(q.get("group"))})
+            elif path == "/lab/jobs":
+                self._send({"jobs": self.lab.list_jobs()})
             else:
                 self._send({"error": "not found"}, 404)
+        except LabError as e:
+            self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)
 
@@ -96,8 +122,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(self.app.withdraw(body["id"]))
             elif path == "/publish":
                 self._send(self.app.publish())
+            elif path == "/lab/groups":
+                self._send(self.lab.configure_group(body["group"], body["quota"]))
+            elif path == "/lab/submit":
+                self._send(self.lab.submit_sheet(
+                    body["group"], body["sheet_id"], body["version"], body["rects"]))
+            elif path == "/lab/cancel":
+                self._send(self.lab.cancel_sheet(body["group"], body["sheet_id"]))
+            elif path == "/lab/claim":
+                job = self.lab.claim_job(body.get("worker_id"))
+                if job is None:
+                    self._send({"job": None, "note": "no work available"})
+                else:
+                    self._send({"job": job})
+            elif path == "/lab/report":
+                self._send(self.lab.report_result(body["token"], body["result"]))
             else:
                 self._send({"error": "not found"}, 404)
+        except LabError as e:
+            self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)
 
@@ -108,12 +151,22 @@ def main():
     p.add_argument("--db", default=os.environ.get("TRAJ_DB", "trajectory.db"))
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--lease-seconds", type=float, default=30.0,
+                   help="工作进程领取凭据的有效期（秒）")
+    p.add_argument("--group", action="append", default=[],
+                   help="预配置小组额度，格式 组名:机时数；可重复")
     args = p.parse_args()
     Handler.app = App(args.db)
+    Handler.lab = Lab(Handler.app.store, lease_seconds=args.lease_seconds)
+    for spec in args.group:
+        if ":" not in spec:
+            raise SystemExit(f"bad --group spec {spec!r}, need NAME:QUOTA")
+        gid, quota = spec.split(":", 1)
+        Handler.lab.configure_group(gid, int(quota))
     if Handler.app.recovery_note:
         print(f"recovery: {Handler.app.recovery_note}", file=sys.stderr)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"trajectory service on http://{args.host}:{args.port} (db={args.db})")
+    print(f"trajectory service on http://{args.host}:{args.port} (db={args.db})", flush=True)
     srv.serve_forever()
 
 
