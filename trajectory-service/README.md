@@ -58,10 +58,12 @@ hash          = SHA-256，域分离；计数与层级绑定进内部节点哈希
 cd trajectory-service
 python3 tests.py       # 轨迹服务单元测试（14 项）
 python3 test_lab.py    # 实验单服务单元测试（24 项）
-python3 test_retire.py # 在线退役/回收单元测试（13 项）
+python3 test_retire.py # 在线退役/回收单元测试（14 项）
+python3 test_alerts.py # 观察区域预警单元测试（22 项）
 python3 demo.py        # 轨迹端到端演示（50 项检查），产物在 demo_out/
 python3 lab_demo.py    # 实验单端到端小样（30 项检查，自动起停服务与工作进程）
 python3 retire_demo.py # 在线退役/回收端到端小样（29 项检查，自动起停服务与工作进程）
+python3 alert_demo.py  # 观察区域预警端到端小样（35 项检查，自动起停服务）
 ```
 
 ### CLI
@@ -268,6 +270,93 @@ python3 retire_demo.py   # 29 项检查，自动起停服务与工作进程，�
 凭有效凭据做完、各类失效凭据取点被拒；回收批次中途强杀服务后用同一库重启续跑；
 无开放版本时的明确报错；回收后仍可接受点变更并发布号段不复用的新版本。
 
+## 观察区域预警（订阅、状态机、服务端收件箱与积压批处理）
+
+助教对**观察区域**登记预警订阅：一个轴对齐闭矩形 + 触发上限 + 恢复下限
+（整数，`0 ≤ 下限 < 上限`）。后台对每个**成功发布版**统计矩形内的获准点数
+（不同编号各计一次，同坐标不同编号分别计数），按状态机把预警/恢复通知投递到
+该助教的服务端收件箱。
+
+### 状态机（同一订阅严格按发布版本顺序判定）
+
+- 订阅登记后的**首个发布版只建立初始状态**：点数 `≥ 上限` 进入 `alarm`，否则
+  `normal`，首版不发任何通知。
+- `normal` 下点数 `≥ 上限` → 发 **alarm** 并进入 `alarm`；
+  `alarm` 下点数 `≤ 下限` → 发 **recovery** 并回到 `normal`；
+  两条阈值线之间保持原状态。
+
+### 规则快照与完整先后顺序
+
+- 登记/改规则/停用/发布都只往只增的 `alert_events` 追加一条事件，事件序号即该库
+  写事务的完整先后顺序（所有写者 `BEGIN IMMEDIATE` 串行化，并发发布与改规则的结果
+  必对应某一种完整先后顺序）。
+- **一条新规则从登记/修改成功后的首个发布版起生效**：发布本身只写 O(1) 条
+  fan-out 行，后台批处理再分页把“发布时刻有效”的规则快照成
+  `alert_pending(订阅, 版本, rule_seq)`。改规则或停用**之前**已发布但尚未判定的
+  版本，其 pending 仍指向旧 `rule_seq`，永远按旧规则做完。
+- 待发布的点变更不属于任何版本；发布事务回滚（含故障注入）不会留下版本或 fan-out，
+  故只有**成功发布**的版本才参与预警。
+
+### 不重不漏的后台批处理
+
+- `POST /alerts/evaluate {"max_items": N}` 是可反复调用的批处理入口，一次最多
+  判定调用方指定数量的（订阅 × 发布版）组合；先做一页有界 fan-out（每页 64 个
+  订阅），再领取无有效租约的 pending 组合逐组合单事务判定，批与批之间服务照常
+  发布、改规则、受理退役。
+- 每个组合先写带过期时间的**租约**（同订阅旧版本未处理完时绝不预租新版本，
+  保证通知与进度按发布顺序产生），再在单事务内完成状态推进、通知落库与
+  pending/租约删除。进程中断后租约到期可重新领取；已完成组合的 pending 已不存在，
+  因此后台重复处理或重启后收件箱**不重复、不漏掉**任何一次状态变化。
+
+### 收件箱
+
+- 通知带**稳定自增编号**，标明订阅、当时的规则快照（矩形/上下限/rule_seq）、
+  发布版本、点数与 alarm/recovery 类型，**不含点坐标或编号**。
+- `GET /alerts/notifications?ta=...&filter=all|acknowledged|unacknowledged`
+  可包含或筛掉已确认项；`POST /alerts/ack {"n_id":...}` 幂等，重复确认同一条
+  返回相同结果。`GET /alerts/subscription?sub_id=...` 可查该订阅已处理到哪个版本
+  及当前状态。
+
+### 与退役/回收的配合（有界、不阻塞）
+
+- 发布与退役受理都**不遍历订阅**。发布时刻若存在有效订阅，为该版开一次
+  `alert:vN` 的 inc 保留根走查；fan-out 完成且该版全部 pending 判定完后开匹配的
+  dec 走查。于是即使某版在后台判定之前退役，也必须先得到当时应得的通知；预警
+  处理完后不再为它保留任何可回收的轨迹节点，回收随即继续。
+- 发布时刻没有任何有效订阅时，该版本与预警无关，不留 fan-out 也不增加保留根。
+
+### 端点与命令
+
+| 方法 | 路径 / 命令 | 说明 |
+|---|---|---|
+| POST | `/alerts/subscribe` `{"ta","rect","upper","lower","sub_id"?}` | 登记订阅（可自定义编号） |
+| POST | `/alerts/modify` `{"sub_id","rect"?,"upper"?,"lower"?}` | 改规则（未给字段保持不变） |
+| POST | `/alerts/disable` `{"sub_id"}` | 停用（新发布版不再判定） |
+| POST | `/alerts/evaluate` `{"max_items","lease_seconds"?,"crash_after_lease"?}` | 后台批处理入口（可反复复跑） |
+| GET | `/alerts/subscriptions?ta=&status=` `/alerts/subscription?sub_id=` | 订阅列表 / 单订阅（含处理进度） |
+| GET | `/alerts/notifications?ta=&filter=&sub_id=` `/alerts/notification?n_id=` | 收件箱 / 单条通知 |
+| POST | `/alerts/ack` `{"n_id"}` | 确认通知（幂等） |
+| GET | `/alerts/overview` | 预警状态机总览（积压、租约、收件箱计数、保留版本） |
+
+```bash
+python3 cli.py --db data.db alert-subscribe --ta alice --rect 0,0,9,9 --upper 3 --lower 1
+python3 cli.py --db data.db alert-evaluate  --max-items 50      # 反复调用直到 idle
+python3 cli.py --db data.db alert-notifications --ta alice --filter unacknowledged
+python3 cli.py --db data.db alert-ack --n-id 1
+python3 cli.py --db data.db alert-subscription --sub-id sub-1   # 已处理到哪个版本
+```
+
+### 可复跑小样
+
+```bash
+python3 alert_demo.py    # 35 项检查，自动起停服务，结束清理临时库
+```
+
+覆盖：首版只建状态与完整 alarm/recovery 滞回；积压期间连续发布、改规则与退役，
+旧 pending 按旧规则快照做完、退役版仍产生应得通知；批处理租约落盘后强杀、重启
+到期补齐且通知不重不漏；确认幂等与收件箱过滤；预警完成后释放保留根、退役版本
+独有节点被物理删除；150 个订阅时发布仍只动有界条数记录。
+
 ## 文件
 
 | 文件 | 说明 |
@@ -276,13 +365,15 @@ python3 retire_demo.py   # 29 项检查，自动起停服务与工作进程，�
 | `kinematics.py` | 纯函数核心：最大平方位移与平局代表点对规则（无 I/O） |
 | `app.py` | SQLite 持久化、写时复制树、两阶段提交与恢复、查询、退役与分批回收状态机 |
 | `lab.py` | 实验单服务：单据、机时账本、窗口作业、领取凭据、凭据门控取点（单事务串行化） |
-| `cli.py` | 命令行：维护/发布/查询/离线验证/故障注入/实验单/退役回收 |
-| `service.py` | HTTP JSON API（仅标准库，含轨迹、实验单、退役回收三组端点） |
+| `alerts.py` | 观察区域预警：订阅与规则快照、只增事件日志、积压 fan-out、租约批处理、状态机与收件箱 |
+| `cli.py` | 命令行：维护/发布/查询/离线验证/故障注入/实验单/退役回收/预警 |
+| `service.py` | HTTP JSON API（仅标准库，含轨迹、实验单、退役回收、预警四组端点） |
 | `worker.py` | 可独立运行的工作进程（HTTP 凭据取点或本地库离线模式） |
 | `demo.py` | 轨迹端到端可复跑演示（50 项检查） |
 | `lab_demo.py` | 实验单端到端可复跑小样（30 项检查） |
 | `retire_demo.py` | 在线退役/回收端到端可复跑小样（29 项检查） |
-| `tests.py` / `test_lab.py` / `test_retire.py` | 轨迹 / 实验单 / 退役回收单元测试 |
+| `alert_demo.py` | 观察区域预警端到端可复跑小样（35 项检查） |
+| `tests.py` / `test_lab.py` / `test_retire.py` / `test_alerts.py` | 轨迹 / 实验单 / 退役回收 / 预警单元测试 |
 
 ## 备注
 

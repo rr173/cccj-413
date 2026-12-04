@@ -31,6 +31,20 @@
   GET  /retirements                                    全部退役版本台账
   POST /recycle   {"crash_after_batch"?: bool}         推进一个回收批次（可复跑）
   GET  /gc                                             回收状态机总览
+
+端点（观察区域预警，新增）：
+  POST /alerts/subscribe   {"ta","rect","upper","lower","sub_id"?}  登记订阅
+  POST /alerts/modify      {"sub_id","rect"?,"upper"?,"lower"?}     修改规则
+  POST /alerts/disable     {"sub_id"}                                停用订阅
+  GET  /alerts/subscriptions?ta=&status=                             订阅与处理进度
+  GET  /alerts/subscription?sub_id=S                                  单订阅（含已处理到哪个版本）
+  POST /alerts/evaluate    {"max_items","lease_seconds"?,"crash_after_lease"?}
+                                                                     后台批处理入口（可反复调用）
+  GET  /alerts/notifications?ta=&filter=all|acknowledged|unacknowledged&sub_id=
+                                                                     助教服务端收件箱
+  GET  /alerts/notification?n_id=N                                    单条通知（稳定编号）
+  POST /alerts/ack         {"n_id"}                                  确认（幂等）
+  GET  /alerts/overview                                               预警状态机总览
 """
 from __future__ import annotations
 
@@ -45,6 +59,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app import App, AppError
 from lab import Lab, LabError
+from alerts import AlertError
 
 _LOCK = threading.Lock()  # 单写者：请求串行化（演示服务，够用）
 
@@ -117,9 +132,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(self.app.retirement_status())
             elif path == "/gc":
                 self._send(self.app.gc_overview())
+            elif path == "/alerts/overview":
+                self._send(self.app.alerts.overview())
+            elif path == "/alerts/subscriptions":
+                self._send({"subscriptions": self.app.alerts.list_subscriptions(
+                    ta=q.get("ta"), status=q.get("status"))})
+            elif path == "/alerts/subscription":
+                self._send(self.app.alerts.get_subscription(q["sub_id"]))
+            elif path == "/alerts/notifications":
+                self._send(self.app.alerts.list_notifications(
+                    q["ta"], nfilter=q.get("filter", "all"), sub_id=q.get("sub_id")))
+            elif path == "/alerts/notification":
+                self._send(self.app.alerts.get_notification(int(q["n_id"])))
             else:
                 self._send({"error": "not found"}, 404)
-        except (LabError, AppError) as e:
+        except (LabError, AppError, AlertError) as e:
             self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)
@@ -166,9 +193,26 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/recycle":
                 self._send(self.app.recycle_step(
                     crash_after_batch=bool(body.get("crash_after_batch"))))
+            elif path == "/alerts/subscribe":
+                self._send(self.app.alerts.subscribe(
+                    body["ta"], body["rect"], body["upper"], body["lower"],
+                    sub_id=body.get("sub_id")))
+            elif path == "/alerts/modify":
+                self._send(self.app.alerts.modify(
+                    body["sub_id"], rect=body.get("rect"),
+                    upper=body.get("upper"), lower=body.get("lower")))
+            elif path == "/alerts/disable":
+                self._send(self.app.alerts.disable(body["sub_id"]))
+            elif path == "/alerts/evaluate":
+                self._send(self.app.alerts.evaluate_batch(
+                    body["max_items"],
+                    lease_seconds=body.get("lease_seconds"),
+                    crash_after_lease=bool(body.get("crash_after_lease"))))
+            elif path == "/alerts/ack":
+                self._send(self.app.alerts.acknowledge(body["n_id"]))
             else:
                 self._send({"error": "not found"}, 404)
-        except (LabError, AppError) as e:
+        except (LabError, AppError, AlertError) as e:
             self._send({"error": str(e)}, e.code)
         except (ValueError, KeyError) as e:
             self._send({"error": str(e)}, 400)

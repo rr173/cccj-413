@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mqt
 from app import App
 from lab import Lab, LabError
+from alerts import AlertError
 
 
 def out(obj):
@@ -149,6 +150,50 @@ def main():
     sp = sub.add_parser("lab-points", help="凭当前有效领取凭据读取对应窗口点与证明")
     sp.add_argument("--token", required=True)
     sp.add_argument("--out", default=None)
+
+    # ---- 观察区域预警 ----
+    sp = sub.add_parser("alert-subscribe", help="登记预警订阅（矩形+上限+恢复下限）")
+    sp.add_argument("--ta", required=True, help="助教编号（通知进入其服务端收件箱）")
+    sp.add_argument("--rect", required=True, help="x0,y0,x1,y1 轴对齐闭矩形")
+    sp.add_argument("--upper", type=int, required=True, help="触发上限（整数）")
+    sp.add_argument("--lower", type=int, required=True, help="恢复下限（整数，0<=lower<upper）")
+    sp.add_argument("--sub-id", default=None, help="自定义订阅编号（省略则自动分配）")
+
+    sp = sub.add_parser("alert-modify", help="修改订阅规则（未提供的字段保持不变）")
+    sp.add_argument("--sub-id", required=True)
+    sp.add_argument("--rect", default=None)
+    sp.add_argument("--upper", type=int, default=None)
+    sp.add_argument("--lower", type=int, default=None)
+
+    sp = sub.add_parser("alert-disable", help="停用订阅")
+    sp.add_argument("--sub-id", required=True)
+
+    sp = sub.add_parser("alert-evaluate", help="后台批处理：判定至多 N 个订阅×发布版组合")
+    sp.add_argument("--max-items", type=int, required=True)
+    sp.add_argument("--lease-seconds", type=float, default=None)
+    sp.add_argument("--crash-after-lease", action="store_true",
+                    help="故障注入：租约落盘后、判定前模拟强杀（exit 3）")
+
+    sp = sub.add_parser("alert-subscriptions", help="列出订阅及处理进度（可按助教/状态过滤）")
+    sp.add_argument("--ta", default=None)
+    sp.add_argument("--status", default=None)
+
+    sp = sub.add_parser("alert-subscription", help="单订阅详情（含已处理到哪个版本）")
+    sp.add_argument("--sub-id", required=True)
+
+    sp = sub.add_parser("alert-notifications", help="助教收件箱（可筛已确认/未确认）")
+    sp.add_argument("--ta", required=True)
+    sp.add_argument("--filter", choices=["all", "acknowledged", "unacknowledged"],
+                    default="all")
+    sp.add_argument("--sub-id", default=None)
+
+    sp = sub.add_parser("alert-notification", help="按稳定编号查单条通知")
+    sp.add_argument("--n-id", type=int, required=True)
+
+    sp = sub.add_parser("alert-ack", help="确认通知（重复确认得到相同结果）")
+    sp.add_argument("--n-id", type=int, required=True)
+
+    sub.add_parser("alert-overview", help="预警状态机总览")
 
     args = p.parse_args()
 
@@ -318,7 +363,58 @@ def main():
                     json.dump(payload, f, ensure_ascii=False, indent=2)
             out(payload)
             return
+        # ---- 观察区域预警 ----
+        if args.cmd == "alert-subscribe":
+            app = get_app(args)
+            rect = [int(v) for v in args.rect.split(",")]
+            out(app.alerts.subscribe(args.ta, rect, args.upper, args.lower,
+                                     sub_id=args.sub_id))
+            return
+        if args.cmd == "alert-modify":
+            app = get_app(args)
+            rect = [int(v) for v in args.rect.split(",")] if args.rect else None
+            out(app.alerts.modify(args.sub_id, rect=rect,
+                                  upper=args.upper, lower=args.lower))
+            return
+        if args.cmd == "alert-disable":
+            app = get_app(args)
+            out(app.alerts.disable(args.sub_id))
+            return
+        if args.cmd == "alert-evaluate":
+            app = get_app(args)
+            out(app.alerts.evaluate_batch(
+                args.max_items, lease_seconds=args.lease_seconds,
+                crash_after_lease=args.crash_after_lease))
+            return
+        if args.cmd == "alert-subscriptions":
+            app = get_app(args)
+            out({"subscriptions": app.alerts.list_subscriptions(
+                ta=args.ta, status=args.status)})
+            return
+        if args.cmd == "alert-subscription":
+            app = get_app(args)
+            out(app.alerts.get_subscription(args.sub_id))
+            return
+        if args.cmd == "alert-notifications":
+            app = get_app(args)
+            out(app.alerts.list_notifications(
+                args.ta, nfilter=args.filter, sub_id=args.sub_id))
+            return
+        if args.cmd == "alert-notification":
+            app = get_app(args)
+            out(app.alerts.get_notification(args.n_id))
+            return
+        if args.cmd == "alert-ack":
+            app = get_app(args)
+            out(app.alerts.acknowledge(args.n_id))
+            return
+        if args.cmd == "alert-overview":
+            app = get_app(args)
+            out(app.alerts.overview())
+            return
     except LabError as e:
+        die(e, code=2)
+    except AlertError as e:
         die(e, code=2)
     except ValueError as e:
         die(e)

@@ -145,6 +145,13 @@ class Store:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_refs'"
         ).fetchone() is None
         self.conn.executescript(GC_SCHEMA)
+        # 预警服务（alerts.py）只新增自己的表：延迟导入避免模块级循环依赖，
+        # 即使只使用轨迹/实验单功能，预警表也一并就位，发布挂钩即可安全生效。
+        try:
+            from alerts import ALERT_SCHEMA as _ALERT_SCHEMA
+            self.conn.executescript(_ALERT_SCHEMA)
+        except ImportError:
+            pass
         if legacy and self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'"
         ).fetchone() is not None and self.conn.execute(
@@ -727,6 +734,9 @@ class App:
         self.depth = int(d) if d is not None else None
         self.tree = Tree(self.store, self.depth) if self.depth is not None else None
         self.recovery_note = self._recover()
+        # 预警订阅服务（与本 App 共用同一 Store；publish 在同事务内挂接 fan-out）。
+        from alerts import AlertService
+        self.alerts = AlertService(self)
 
     @property
     def space(self):
@@ -840,6 +850,9 @@ class App:
         # 新发布版成为一条保留根：开启一次有界 inc 走查，整棵树（含与历史版本共享的
         # 节点）的引用 +1 由回收批次分批展开，发布本身保持 O(depth) 有界。
         self.store.gc_walk_open("inc", f"v{v}", root, self.depth, version=v)
+        # 预警挂钩（同事务，只写 O(1) 条事件/fan-out 行 + 一次 inc 走查，
+        # 不遍历订阅）：只有成功提交的发布版才会进入预警判定。
+        self.alerts.publish_hook(v)
         if crash_after == "tx":
             os._exit(3)  # 模拟发布事务中途崩溃：回滚，版本与走查都不产生
         self.store.commit()
